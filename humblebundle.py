@@ -1,137 +1,184 @@
 import json
-from collections import defaultdict, namedtuple
+import re
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
-from magiccionary import keep_keys
+
+from rsc import Flight
 
 data_dir = Path("data")
 data_dir.mkdir(exist_ok=True)
 
-Entry = namedtuple("Entry", ["query_time", "kind", "url", "content"])
+BASE_URL = "https://www.humblebundle.com"
 
-query_time = datetime.now()
-query_time_str = query_time.isoformat()
-
-keep_keys_list = [
-    "machine_name",
-    "author",
-    # "at_time|datetime",
-    [
-        "basic_data",
-        [
-            "eula",
-            "human_name",
-            "detailed_marketing_blurb",
-            "short_marketing_blurb",
-            "media_type",
-            "description",
-            "legal_disclaimer",
-            "required_account_links",
-            "end_time|datetime",
-        ],
-    ],
-    [
-        "tier_item_data",
-        "*",
-        [
-            "human_name",
-            "machine_name",
-            "youtube_link",
-            "callout",
-            "publishers",
-            "side_box_art_text",
-            "third_party_subscribe_text",
-            "msrp_price",
-            "min_price|money",
-            "subtitle_html",
-            "description_text",
-            "user_ratings",
-            "developers",
-            "item_content_type",
-        ],
-    ],
-    [
-        "charity_data",
-        "charity_items",
-        "*",
-        [
-            "machine_name",
-            "youtube_link",
-            "item_content_type",
-            "subtitle_html",
-            "description_text",
-            "human_name",
-            "developers",
-            "publishers",
-            "user_ratings",
-        ],
-    ],
-]
+# The site's category names, mapped to the media types the dataset has always used.
+MEDIA_TYPES = {"games": "game", "books": "ebook", "software": "software"}
 
 
-def load_js_data(page, script_id, extract_key=None):
-    script_id = script_id.lstrip("/")
-    page = requests.get(f"https://www.humblebundle.com/{page}")
-    soup = BeautifulSoup(page.content, "html.parser")
-    data = json.loads(soup.find("script", {"id": script_id}).text)
-    if extract_key:
-        data = data[extract_key]
-    return data
+def load_flight(path):
+    response = requests.get(f"{BASE_URL}/{path.lstrip('/')}", timeout=60)
+    response.raise_for_status()
+    return Flight(response.text)
 
 
-all_bundles_data = load_js_data("bundles", "landingPage-json-data", "data")
+def parse_datetime(value):
+    return datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S") if value else None
 
 
-kept = keep_keys(
-    all_bundles_data,
-    [
-        [
-            "*",
-            "mosaic",
-            "[]",
-            "products",
-            "[]",
-            [
-                "machine_name",
-                "tile_short_name",
-                "short_marketing_blurb",
-                "marketing_blurb",
-                "detailed_marketing_blurb",
-                "author",
-                "start_date|datetime",
-                "end_date|datetime",
-                "type",
-                "product_url",
-            ],
-        ],
-    ],
-)
+def html_to_text(html):
+    return BeautifulSoup(html, "html.parser").get_text(" ", strip=True) if html else None
 
 
-perserved_all_bundles_data = {}
-for k in kept.keys():
-    perserved_all_bundles_data[k] = kept[k]["mosaic"][0]["products"]
+def money(price):
+    return {"currency": price["currencyCode"], "amount": float(price["amount"])} if price else None
+
+
+def load_bundle_listings():
+    """Bundles on the /bundles landing page, keyed by productKey (the old machine_name)."""
+    flight = load_flight("bundles")
+    listings = {
+        product["productKey"]: product
+        for product in flight.find_all(lambda d: "productKey" in d and "url" in d and "productType" in d)
+        if product["productType"] == "humble-bundle"
+    }
+    if not listings:
+        raise RuntimeError("No bundles found on the /bundles page; its structure may have changed.")
+    return listings
+
+
+def load_bundle_page(url):
+    pages = list(load_flight(url).find_all(lambda d: "tiers" in d and "slug" in d and "bundleType" in d))
+    if not pages:
+        raise RuntimeError(f"No bundle data found on {url}; its structure may have changed.")
+    return pages[0]
+
+
+def item_machine_names(keys, bundle_suffixes):
+    """Map the new per-bundle item keys to the bare names the old data used.
+
+    Items are now keyed per bundle, e.g. "astralascent_beatemups2games" or
+    "wastelandramps_softwarebundle", where the old data had "astralascent". A key whose
+    stripped name would clash with another item's keeps its full key.
+    """
+
+    def strip(key):
+        for suffix in bundle_suffixes:
+            if suffix and key.endswith(f"_{suffix}") and len(key) > len(suffix) + 1:
+                return key[: -len(suffix) - 1]
+        return key
+
+    stripped = {key: strip(key) for key in keys}
+    counts = defaultdict(int)
+    for name in stripped.values():
+        counts[name] += 1
+    return {key: name if counts[name] == 1 else key for key, name in stripped.items()}
+
+
+def build_record(listing, page):
+    media_type = MEDIA_TYPES.get(page["bundleType"], page["bundleType"])
+    tiers = page.get("tiers") or []
+    description = page.get("description")
+    if not description or description.strip().lower() == "placeholder":
+        description = page.get("details")
+
+    item_keys = {item["key"] for tier in tiers for item in tier.get("bundleItems") or []}
+    bundle_suffixes = [
+        listing["productKey"],
+        tiers[0]["sku"].rsplit("_", 1)[0] if tiers and tiers[0].get("sku") else None,
+        "softwarebundle",
+        "bookbundle",
+        "bundle",
+    ]
+    names = item_machine_names(item_keys, bundle_suffixes)
+
+    tier_item_data = {}
+    min_prices = {}
+    for tier in tiers:
+        price = money(tier.get("price"))
+        for item in tier.get("bundleItems") or []:
+            name = names[item["key"]]
+            if price and (name not in min_prices or price["amount"] < min_prices[name]["amount"]):
+                min_prices[name] = price
+            if name in tier_item_data:
+                continue
+            videos = [c["youtubeId"] for c in item.get("carousel") or [] if c.get("type") == "video"]
+            rating = item.get("steamRating")
+            tier_item_data[name] = {
+                "human_name": item.get("title"),
+                "machine_name": name,
+                "youtube_link": videos[0] if videos else None,
+                "callout": None,
+                "publishers": [{"publisher-name": p["name"]} for p in item.get("publishers") or []],
+                "side_box_art_text": None,
+                "third_party_subscribe_text": None,
+                "msrp_price": money(item.get("msrp")),
+                "subtitle_html": None,
+                "description_text": item.get("description"),
+                "user_ratings": {"steam_percent|decimal": rating / 100} if rating is not None else {},
+                "developers": [{"developer-name": d["name"]} for d in item.get("developers") or []],
+                "item_content_type": MEDIA_TYPES.get(item.get("bundleType"), item.get("bundleType")),
+            }
+    for name, price in min_prices.items():
+        tier_item_data[name]["min_price|money"] = price
+
+    charity_items = {}
+    for charity in page.get("supportingCharities") or []:
+        name = re.sub(r"[^a-z0-9]", "", charity["name"].lower())
+        charity_items[name] = {
+            "machine_name": name,
+            "youtube_link": None,
+            "item_content_type": None,
+            "subtitle_html": None,
+            "description_text": charity.get("description"),
+            "human_name": charity["name"],
+            "developers": [],
+            "publishers": [],
+            "user_ratings": {},
+        }
+
+    delivery_methods = sorted(
+        {method for tier in tiers for item in tier.get("bundleItems") or [] for method in item.get("deliveryMethods") or []}
+    )
+    end_date = parse_datetime(page.get("endDate") or listing.get("endDate"))
+
+    return {
+        "machine_name": listing["productKey"],
+        "author": None,
+        "basic_data": {
+            "eula": None,
+            "human_name": page.get("title"),
+            "detailed_marketing_blurb": html_to_text(description),
+            "short_marketing_blurb": page.get("headline"),
+            "media_type": media_type,
+            "description": description,
+            "legal_disclaimer": None,
+            "required_account_links": delivery_methods,
+            "end_time|datetime": end_date,
+        },
+        "tier_item_data": tier_item_data,
+        "charity_data": {"charity_items": charity_items},
+        "from_bundle": {
+            "machine_name": listing["productKey"],
+            "tile_short_name": listing.get("title"),
+            "short_marketing_blurb": page.get("headline"),
+            "marketing_blurb": None,
+            "detailed_marketing_blurb": html_to_text(description),
+            "author": None,
+            "start_date|datetime": parse_datetime(page.get("startDate")),
+            "end_date|datetime": end_date,
+            "type": "bundle",
+            "product_url": listing["url"],
+        },
+    }
 
 
 product_data_list = []
-for kind in perserved_all_bundles_data.keys():
-    for product in perserved_all_bundles_data[kind]:
-        product["start_date|datetime"] = datetime.strptime(product["start_date|datetime"][:19], "%Y-%m-%dT%H:%M:%S")
-        product["end_date|datetime"] = datetime.strptime(product["end_date|datetime"][:19], "%Y-%m-%dT%H:%M:%S")
-        product_data = load_js_data(product["product_url"], "webpack-bundle-page-data", "bundleData")
-        product_data = keep_keys(product_data, keep_keys_list)
-        try:
-            product_data["basic_data"]["end_time|datetime"] = datetime.strptime(
-                product_data["basic_data"]["end_time|datetime"][:19], "%Y-%m-%dT%H:%M:%S"
-            )
-        except:
-            print("No end date found")
-            pass
-        product_data["from_bundle"] = product
-        product_data_list.append(product_data)
+for listing in load_bundle_listings().values():
+    page = load_bundle_page(listing["url"])
+    product_data_list.append(build_record(listing, page))
 
 
 class DateTimeCodec(json.JSONEncoder):

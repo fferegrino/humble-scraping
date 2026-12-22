@@ -29,6 +29,8 @@ There is one JSON Lines file per month, `bundles-YYYY-MM.jsonl`, holding the bun
 
 A bundle is updated in place while it stays on the listing, so files for recent months change from day to day.
 
+In November 2026 Humble Bundle rebuilt its site, and the scraper now maps the new site's data onto the same fields. From then on, `author`, `basic_data.eula`, `basic_data.legal_disclaimer`, `from_bundle.marketing_blurb` and the items' `callout`, `subtitle_html`, `side_box_art_text` and `third_party_subscribe_text` are always null, because the new site no longer publishes them. Item ratings come from Steam (`user_ratings.steam_percent|decimal`). Bundles that started while the scraper was down (November 1 to December 21, 2026) were only captured if they were still on sale afterwards.
+
 Also available on [Kaggle](https://www.kaggle.com/datasets/ioexception/humble-scraping). The code that builds it lives at [fferegrino/humble-scraping](https://github.com/fferegrino/humble-scraping).
 
 Bundle names, descriptions and artwork links belong to Humble Bundle and the respective publishers.
